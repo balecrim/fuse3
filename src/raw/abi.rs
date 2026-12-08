@@ -161,6 +161,18 @@ pub const FUSE_EXPLICIT_INVAL_DATA: u32 = 1 << 25;
 /// map_alignment field is valid
 pub const FUSE_MAP_ALIGNMENT: u32 = 1 << 26;
 
+#[cfg(not(target_os = "macos"))]
+/// fs handles killing suid/sgid/cap on write/chown/trunc (v2)
+pub const FUSE_HANDLE_KILLPRIV_V2: u32 = 1 << 28;
+
+#[cfg(not(target_os = "macos"))]
+/// extended `fuse_init_in`/`fuse_init_out` with `flags2`
+pub const FUSE_INIT_EXT: u32 = 1 << 30;
+
+#[cfg(not(target_os = "macos"))]
+/// allow `mmap` on files opened with `FOPEN_DIRECT_IO` (bit 36 overall, bit 4 in `flags2`)
+pub const FUSE_DIRECT_IO_ALLOW_MMAP_EXT: u32 = 1 << 4;
+
 #[cfg(target_os = "macos")]
 pub const FUSE_ALLOCATE: u32 = 1 << 27;
 #[cfg(target_os = "macos")]
@@ -189,6 +201,20 @@ pub const FUSE_GETATTR_FH: u32 = 1 << 0;
 // Lock flags, this is BSD file lock
 pub const FUSE_LK_FLOCK: u32 = 1 << 0;
 
+// Open reply flags (`fuse_open_out.open_flags`)
+/// bypass page cache for this open file
+pub const FOPEN_DIRECT_IO: u32 = 1 << 0;
+/// don't invalidate the data cache on open
+pub const FOPEN_KEEP_CACHE: u32 = 1 << 1;
+/// the file is not seekable
+pub const FOPEN_NONSEEKABLE: u32 = 1 << 2;
+/// allow caching this directory
+pub const FOPEN_CACHE_DIR: u32 = 1 << 3;
+/// the file is stream-like (no file position at all)
+pub const FOPEN_STREAM: u32 = 1 << 4;
+/// don't flush data cache on close (unless `FUSE_WRITEBACK_CACHE`)
+pub const FOPEN_NOFLUSH: u32 = 1 << 5;
+
 #[allow(dead_code)]
 // Write flags
 /// delayed write from page cache, file handle is guessed
@@ -197,6 +223,10 @@ pub const FUSE_WRITE_CACHE: u32 = 1 << 0;
 #[allow(dead_code)]
 /// lock_owner field is valid
 pub const FUSE_WRITE_LOCKOWNER: u32 = 1 << 1;
+
+#[allow(dead_code)]
+/// kill suid and sgid bits on this write (requires `FUSE_HANDLE_KILLPRIV_V2`)
+pub const FUSE_WRITE_KILL_SUIDGID: u32 = 1 << 2;
 
 #[allow(dead_code)]
 // Read flags
@@ -852,7 +882,8 @@ pub struct fuse_init_out {
     pub time_gran: u32,
     pub max_pages: u16,
     pub map_alignment: u16,
-    pub unused: [u32; 8],
+    pub flags2: u32,
+    pub unused: [u32; 7],
 }
 
 /*#[derive(Debug)]

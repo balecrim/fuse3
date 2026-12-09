@@ -462,12 +462,17 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             Some("fuse")
         };
 
+        let fs_type = match self.mount_options.subtype.as_deref() {
+            Some(subtype) => format!("fuse.{subtype}"),
+            None => "fuse".to_string(),
+        };
+
         debug!("mount options {:?}", options);
 
         if let Err(err) = mount::mount(
             fs_name,
             mount_path,
-            Some("fuse"),
+            Some(fs_type.as_str()),
             self.mount_options.flags(),
             Some(options.as_os_str()),
         ) {
@@ -1023,7 +1028,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         fuse_connection: &FuseConnection,
         fs: &FS,
     ) -> IoResult<NonZeroU32> {
-        let init_in = match fuse_init_in::read_from_prefix(data) {
+        let (init_in, rest) = match fuse_init_in::read_from_prefix(data) {
             Err(err) => {
                 error!(
                     "deserialize fuse_init_in failed {}, request unique {}",
@@ -1046,195 +1051,27 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
                 return Err(IoError::from_raw_os_error(libc::EINVAL));
             }
 
-            Ok((init_in, _)) => init_in,
+            Ok(parsed) => parsed,
         };
 
-        debug!("fuse_init {:?}", init_in);
-
-        let mut reply_flags = 0;
-
-        // TODO: most of these FUSE_* flags should be controllable by the consuming crate.
-        if init_in.flags & FUSE_ASYNC_READ > 0 {
-            debug!("enable FUSE_ASYNC_READ");
-
-            reply_flags |= FUSE_ASYNC_READ;
-        }
-
-        #[cfg(feature = "file-lock")]
-        if init_in.flags & FUSE_POSIX_LOCKS > 0 {
-            debug!("enable FUSE_POSIX_LOCKS");
-
-            reply_flags |= FUSE_POSIX_LOCKS;
-        }
-
-        if init_in.flags & FUSE_FILE_OPS > 0 {
-            debug!("enable FUSE_FILE_OPS");
-
-            reply_flags |= FUSE_FILE_OPS;
-        }
-
-        if init_in.flags & FUSE_ATOMIC_O_TRUNC > 0 {
-            debug!("enable FUSE_ATOMIC_O_TRUNC");
-
-            reply_flags |= FUSE_ATOMIC_O_TRUNC;
-        }
-
-        if init_in.flags & FUSE_EXPORT_SUPPORT > 0 {
-            debug!("enable FUSE_EXPORT_SUPPORT");
-
-            reply_flags |= FUSE_EXPORT_SUPPORT;
-        }
-
-        if init_in.flags & FUSE_BIG_WRITES > 0 {
-            debug!("enable FUSE_BIG_WRITES");
-
-            reply_flags |= FUSE_BIG_WRITES;
-        }
-
-        if init_in.flags & FUSE_DONT_MASK > 0 && self.mount_options.dont_mask {
-            debug!("enable FUSE_DONT_MASK");
-
-            reply_flags |= FUSE_DONT_MASK;
-        }
-
         #[cfg(not(target_os = "macos"))]
-        if init_in.flags & FUSE_SPLICE_WRITE > 0 {
-            debug!("enable FUSE_SPLICE_WRITE");
-
-            reply_flags |= FUSE_SPLICE_WRITE;
-        }
-
-        #[cfg(not(target_os = "macos"))]
-        if init_in.flags & FUSE_SPLICE_MOVE > 0 {
-            debug!("enable FUSE_SPLICE_MOVE");
-
-            reply_flags |= FUSE_SPLICE_MOVE;
-        }
-
-        #[cfg(not(target_os = "macos"))]
-        if init_in.flags & FUSE_SPLICE_READ > 0 {
-            debug!("enable FUSE_SPLICE_READ");
-
-            reply_flags |= FUSE_SPLICE_READ;
-        }
-
-        // posix lock used, maybe we don't need bsd lock
-        /*if init_in.flags&FUSE_FLOCK_LOCKS>0 {
-            reply_flags |= FUSE_FLOCK_LOCKS;
-        }*/
-
-        /*if init_in.flags & FUSE_HAS_IOCTL_DIR > 0 {
-            debug!("enable FUSE_HAS_IOCTL_DIR");
-
-            reply_flags |= FUSE_HAS_IOCTL_DIR;
-        }*/
-
-        if init_in.flags & FUSE_AUTO_INVAL_DATA > 0 {
-            debug!("enable FUSE_AUTO_INVAL_DATA");
-
-            reply_flags |= FUSE_AUTO_INVAL_DATA;
-        }
-
-        if init_in.flags & FUSE_DO_READDIRPLUS > 0 || self.mount_options.force_readdir_plus {
-            debug!("enable FUSE_DO_READDIRPLUS");
-
-            reply_flags |= FUSE_DO_READDIRPLUS;
-        }
-
-        if init_in.flags & FUSE_READDIRPLUS_AUTO > 0 && !self.mount_options.force_readdir_plus {
-            debug!("enable FUSE_READDIRPLUS_AUTO");
-
-            reply_flags |= FUSE_READDIRPLUS_AUTO;
-        }
-
-        if init_in.flags & FUSE_ASYNC_DIO > 0 {
-            debug!("enable FUSE_ASYNC_DIO");
-
-            reply_flags |= FUSE_ASYNC_DIO;
-        }
-
-        if init_in.flags & FUSE_WRITEBACK_CACHE > 0 && self.mount_options.write_back {
-            debug!("enable FUSE_WRITEBACK_CACHE");
-
-            reply_flags |= FUSE_WRITEBACK_CACHE;
-        }
-
-        if init_in.flags & FUSE_NO_OPEN_SUPPORT > 0 && self.mount_options.no_open_support {
-            debug!("enable FUSE_NO_OPEN_SUPPORT");
-
-            reply_flags |= FUSE_NO_OPEN_SUPPORT;
-        }
-
-        if init_in.flags & FUSE_PARALLEL_DIROPS > 0 {
-            debug!("enable FUSE_PARALLEL_DIROPS");
-
-            reply_flags |= FUSE_PARALLEL_DIROPS;
-        }
-
-        if init_in.flags & FUSE_HANDLE_KILLPRIV > 0 && self.mount_options.handle_killpriv {
-            debug!("enable FUSE_HANDLE_KILLPRIV");
-
-            reply_flags |= FUSE_HANDLE_KILLPRIV;
-        }
-
-        if init_in.flags & FUSE_POSIX_ACL > 0 && self.mount_options.default_permissions {
-            debug!("enable FUSE_POSIX_ACL");
-
-            reply_flags |= FUSE_POSIX_ACL;
-        }
-
-        if init_in.flags & FUSE_MAX_PAGES > 0 {
-            debug!("enable FUSE_MAX_PAGES");
-
-            reply_flags |= FUSE_MAX_PAGES;
-        }
-
-        if init_in.flags & FUSE_CACHE_SYMLINKS > 0 {
-            debug!("enable FUSE_CACHE_SYMLINKS");
-
-            reply_flags |= FUSE_CACHE_SYMLINKS;
-        }
-
-        if init_in.flags & FUSE_NO_OPENDIR_SUPPORT > 0 && self.mount_options.no_open_dir_support {
-            debug!("enable FUSE_NO_OPENDIR_SUPPORT");
-
-            reply_flags |= FUSE_NO_OPENDIR_SUPPORT;
-        }
-
+        let init_in_flags2 = if init_in.flags & FUSE_INIT_EXT > 0 {
+            u32::read_from_prefix(rest)
+                .map(|(flags2, _)| flags2)
+                .unwrap_or(0)
+        } else {
+            0
+        };
         #[cfg(target_os = "macos")]
-        if init_in.flags & FUSE_ALLOCATE > 0 {
-            debug!("enable FUSE_ALLOCATE");
+        let init_in_flags2 = {
+            let _ = rest;
+            0
+        };
 
-            reply_flags |= FUSE_ALLOCATE;
-        }
+        debug!("fuse_init {:?} flags2={:#x}", init_in, init_in_flags2);
 
-        #[cfg(target_os = "macos")]
-        if init_in.flags & FUSE_EXCHANGE_DATA > 0 {
-            debug!("enable FUSE_EXCHANGE_DATA");
-
-            reply_flags |= FUSE_EXCHANGE_DATA;
-        }
-
-        #[cfg(target_os = "macos")]
-        if init_in.flags & FUSE_CASE_INSENSITIVE > 0 {
-            debug!("enable FUSE_CASE_INSENSITIVE");
-
-            reply_flags |= FUSE_CASE_INSENSITIVE;
-        }
-
-        #[cfg(target_os = "macos")]
-        if init_in.flags & FUSE_VOL_RENAME > 0 {
-            debug!("enable FUSE_VOL_RENAME");
-
-            reply_flags |= FUSE_VOL_RENAME;
-        }
-
-        #[cfg(target_os = "macos")]
-        if init_in.flags & FUSE_XTIMES > 0 {
-            debug!("enable FUSE_XTIMES");
-
-            reply_flags |= FUSE_XTIMES;
-        }
+        let (reply_flags, reply_flags2) =
+            negotiate_init_flags(init_in.flags, init_in_flags2, &self.mount_options);
 
         // TODO: pass init_in to init, so the file system will know which flags are in use.
         let reply = match fs.init(request).await {
@@ -1271,7 +1108,8 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             time_gran: DEFAULT_TIME_GRAN,
             max_pages: DEFAULT_MAX_PAGES,
             map_alignment: DEFAULT_MAP_ALIGNMENT,
-            unused: [0; 8],
+            flags2: reply_flags2,
+            unused: [0; 7],
         };
 
         debug!("fuse init out {:?}", init_out);
@@ -4022,6 +3860,218 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
     }
 }
 
+/// Negotiate `fuse_init_out` `(flags, flags2)` from the kernel's `fuse_init_in` flags and
+/// configured [`MountOptions`].
+fn negotiate_init_flags(
+    init_in_flags: u32,
+    init_in_flags2: u32,
+    mount_options: &MountOptions,
+) -> (u32, u32) {
+    let mut reply_flags = 0;
+    let mut reply_flags2 = 0;
+
+    if init_in_flags & FUSE_ASYNC_READ > 0 {
+        debug!("enable FUSE_ASYNC_READ");
+
+        reply_flags |= FUSE_ASYNC_READ;
+    }
+
+    #[cfg(feature = "file-lock")]
+    if init_in_flags & FUSE_POSIX_LOCKS > 0 {
+        debug!("enable FUSE_POSIX_LOCKS");
+
+        reply_flags |= FUSE_POSIX_LOCKS;
+    }
+
+    if init_in_flags & FUSE_FILE_OPS > 0 {
+        debug!("enable FUSE_FILE_OPS");
+
+        reply_flags |= FUSE_FILE_OPS;
+    }
+
+    if init_in_flags & FUSE_ATOMIC_O_TRUNC > 0 {
+        debug!("enable FUSE_ATOMIC_O_TRUNC");
+
+        reply_flags |= FUSE_ATOMIC_O_TRUNC;
+    }
+
+    if init_in_flags & FUSE_EXPORT_SUPPORT > 0 {
+        debug!("enable FUSE_EXPORT_SUPPORT");
+
+        reply_flags |= FUSE_EXPORT_SUPPORT;
+    }
+
+    if init_in_flags & FUSE_BIG_WRITES > 0 {
+        debug!("enable FUSE_BIG_WRITES");
+
+        reply_flags |= FUSE_BIG_WRITES;
+    }
+
+    if init_in_flags & FUSE_DONT_MASK > 0 && mount_options.dont_mask {
+        debug!("enable FUSE_DONT_MASK");
+
+        reply_flags |= FUSE_DONT_MASK;
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    if init_in_flags & FUSE_SPLICE_WRITE > 0 {
+        debug!("enable FUSE_SPLICE_WRITE");
+
+        reply_flags |= FUSE_SPLICE_WRITE;
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    if init_in_flags & FUSE_SPLICE_MOVE > 0 {
+        debug!("enable FUSE_SPLICE_MOVE");
+
+        reply_flags |= FUSE_SPLICE_MOVE;
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    if init_in_flags & FUSE_SPLICE_READ > 0 {
+        debug!("enable FUSE_SPLICE_READ");
+
+        reply_flags |= FUSE_SPLICE_READ;
+    }
+
+    if init_in_flags & FUSE_AUTO_INVAL_DATA > 0 && !mount_options.disable_auto_inval_data {
+        debug!("enable FUSE_AUTO_INVAL_DATA");
+
+        reply_flags |= FUSE_AUTO_INVAL_DATA;
+    }
+
+    if !mount_options.disable_readdir_plus || mount_options.force_readdir_plus {
+        if init_in_flags & FUSE_DO_READDIRPLUS > 0 || mount_options.force_readdir_plus {
+            debug!("enable FUSE_DO_READDIRPLUS");
+
+            reply_flags |= FUSE_DO_READDIRPLUS;
+        }
+
+        if init_in_flags & FUSE_READDIRPLUS_AUTO > 0 && !mount_options.force_readdir_plus {
+            debug!("enable FUSE_READDIRPLUS_AUTO");
+
+            reply_flags |= FUSE_READDIRPLUS_AUTO;
+        }
+    }
+
+    if init_in_flags & FUSE_ASYNC_DIO > 0 {
+        debug!("enable FUSE_ASYNC_DIO");
+
+        reply_flags |= FUSE_ASYNC_DIO;
+    }
+
+    if init_in_flags & FUSE_WRITEBACK_CACHE > 0 && mount_options.write_back {
+        debug!("enable FUSE_WRITEBACK_CACHE");
+
+        reply_flags |= FUSE_WRITEBACK_CACHE;
+    }
+
+    if init_in_flags & FUSE_NO_OPEN_SUPPORT > 0 && mount_options.no_open_support {
+        debug!("enable FUSE_NO_OPEN_SUPPORT");
+
+        reply_flags |= FUSE_NO_OPEN_SUPPORT;
+    }
+
+    if init_in_flags & FUSE_PARALLEL_DIROPS > 0 {
+        debug!("enable FUSE_PARALLEL_DIROPS");
+
+        reply_flags |= FUSE_PARALLEL_DIROPS;
+    }
+
+    if init_in_flags & FUSE_HANDLE_KILLPRIV > 0 && mount_options.handle_killpriv {
+        debug!("enable FUSE_HANDLE_KILLPRIV");
+
+        reply_flags |= FUSE_HANDLE_KILLPRIV;
+    }
+
+    let enable_posix_acl = mount_options
+        .posix_acl
+        .unwrap_or(mount_options.default_permissions);
+    if init_in_flags & FUSE_POSIX_ACL > 0 && enable_posix_acl {
+        debug!("enable FUSE_POSIX_ACL");
+
+        reply_flags |= FUSE_POSIX_ACL;
+    }
+
+    if init_in_flags & FUSE_MAX_PAGES > 0 {
+        debug!("enable FUSE_MAX_PAGES");
+
+        reply_flags |= FUSE_MAX_PAGES;
+    }
+
+    if init_in_flags & FUSE_CACHE_SYMLINKS > 0 {
+        debug!("enable FUSE_CACHE_SYMLINKS");
+
+        reply_flags |= FUSE_CACHE_SYMLINKS;
+    }
+
+    if init_in_flags & FUSE_NO_OPENDIR_SUPPORT > 0 && mount_options.no_open_dir_support {
+        debug!("enable FUSE_NO_OPENDIR_SUPPORT");
+
+        reply_flags |= FUSE_NO_OPENDIR_SUPPORT;
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        if init_in_flags & FUSE_HANDLE_KILLPRIV_V2 > 0 && mount_options.handle_killpriv_v2 {
+            debug!("enable FUSE_HANDLE_KILLPRIV_V2");
+
+            reply_flags |= FUSE_HANDLE_KILLPRIV_V2;
+        }
+
+        if init_in_flags & FUSE_INIT_EXT > 0 {
+            if init_in_flags2 & FUSE_DIRECT_IO_ALLOW_MMAP_EXT > 0
+                && mount_options.direct_io_allow_mmap
+            {
+                debug!("enable FUSE_DIRECT_IO_ALLOW_MMAP");
+
+                reply_flags2 |= FUSE_DIRECT_IO_ALLOW_MMAP_EXT;
+            }
+
+            if reply_flags2 != 0 {
+                reply_flags |= FUSE_INIT_EXT;
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = init_in_flags2;
+
+        if init_in_flags & FUSE_ALLOCATE > 0 {
+            debug!("enable FUSE_ALLOCATE");
+
+            reply_flags |= FUSE_ALLOCATE;
+        }
+
+        if init_in_flags & FUSE_EXCHANGE_DATA > 0 {
+            debug!("enable FUSE_EXCHANGE_DATA");
+
+            reply_flags |= FUSE_EXCHANGE_DATA;
+        }
+
+        if init_in_flags & FUSE_CASE_INSENSITIVE > 0 {
+            debug!("enable FUSE_CASE_INSENSITIVE");
+
+            reply_flags |= FUSE_CASE_INSENSITIVE;
+        }
+
+        if init_in_flags & FUSE_VOL_RENAME > 0 {
+            debug!("enable FUSE_VOL_RENAME");
+
+            reply_flags |= FUSE_VOL_RENAME;
+        }
+
+        if init_in_flags & FUSE_XTIMES > 0 {
+            debug!("enable FUSE_XTIMES");
+
+            reply_flags |= FUSE_XTIMES;
+        }
+    }
+
+    (reply_flags, reply_flags2)
+}
+
 /// Run `fut` in the background on the runtime of the session.
 pub(crate) fn spawn_task<F>(fut: F)
 where
@@ -4042,4 +4092,79 @@ where
 
     #[cfg(all(not(feature = "tokio-runtime"), feature = "async-io-runtime"))]
     task::spawn(fut.instrument(span)).detach()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn init_out_abi_size_remains_64_bytes() {
+        assert_eq!(FUSE_INIT_OUT_SIZE, 64);
+    }
+
+    #[test]
+    fn negotiate_init_flags_preserves_defaults() {
+        let kernel_flags = FUSE_AUTO_INVAL_DATA
+            | FUSE_DO_READDIRPLUS
+            | FUSE_READDIRPLUS_AUTO
+            | FUSE_POSIX_ACL
+            | FUSE_ATOMIC_O_TRUNC;
+        #[cfg(not(target_os = "macos"))]
+        let kernel_flags = kernel_flags | FUSE_HANDLE_KILLPRIV_V2 | FUSE_INIT_EXT;
+        #[cfg(not(target_os = "macos"))]
+        let kernel_flags2 = FUSE_DIRECT_IO_ALLOW_MMAP_EXT;
+        #[cfg(target_os = "macos")]
+        let kernel_flags2 = 0;
+
+        let mut opts = MountOptions::default();
+        opts.default_permissions(true);
+        let (flags, flags2) = negotiate_init_flags(kernel_flags, kernel_flags2, &opts);
+        assert_ne!(flags & FUSE_AUTO_INVAL_DATA, 0);
+        assert_ne!(flags & FUSE_DO_READDIRPLUS, 0);
+        assert_ne!(flags & FUSE_READDIRPLUS_AUTO, 0);
+        assert_ne!(flags & FUSE_POSIX_ACL, 0);
+        assert_ne!(flags & FUSE_ATOMIC_O_TRUNC, 0);
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(flags & FUSE_HANDLE_KILLPRIV_V2, 0);
+            assert_eq!(flags & FUSE_INIT_EXT, 0);
+        }
+        assert_eq!(flags2, 0);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn negotiate_init_flags_honors_explicit_controls_and_ext_flags() {
+        let kernel_flags = FUSE_AUTO_INVAL_DATA
+            | FUSE_DO_READDIRPLUS
+            | FUSE_READDIRPLUS_AUTO
+            | FUSE_POSIX_ACL
+            | FUSE_HANDLE_KILLPRIV_V2
+            | FUSE_INIT_EXT;
+        let kernel_flags2 = FUSE_DIRECT_IO_ALLOW_MMAP_EXT;
+
+        let mut opts = MountOptions::default();
+        opts.default_permissions(true)
+            .posix_acl(false)
+            .auto_inval_data(false)
+            .readdir_plus(false)
+            .handle_killpriv_v2(true)
+            .direct_io_allow_mmap(true);
+
+        let (flags, flags2) = negotiate_init_flags(kernel_flags, kernel_flags2, &opts);
+        assert_eq!(flags & FUSE_AUTO_INVAL_DATA, 0);
+        assert_eq!(flags & FUSE_DO_READDIRPLUS, 0);
+        assert_eq!(flags & FUSE_READDIRPLUS_AUTO, 0);
+        assert_eq!(flags & FUSE_POSIX_ACL, 0);
+        assert_ne!(flags & FUSE_HANDLE_KILLPRIV_V2, 0);
+        assert_ne!(flags & FUSE_INIT_EXT, 0);
+        assert_ne!(flags2 & FUSE_DIRECT_IO_ALLOW_MMAP_EXT, 0);
+
+        // Without kernel FUSE_INIT_EXT, flags2 capabilities must not be enabled.
+        let (flags_no_ext, flags2_no_ext) =
+            negotiate_init_flags(kernel_flags & !FUSE_INIT_EXT, kernel_flags2, &opts);
+        assert_eq!(flags_no_ext & FUSE_INIT_EXT, 0);
+        assert_eq!(flags2_no_ext, 0);
+    }
 }

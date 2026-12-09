@@ -21,6 +21,7 @@ pub struct MountOptions {
     pub(crate) dirsync: bool,
     pub(crate) default_permissions: bool,
     pub(crate) fs_name: Option<String>,
+    pub(crate) subtype: Option<String>,
     pub(crate) gid: Option<u32>,
     #[cfg(any(target_os = "macos", target_os = "freebsd"))]
     pub(crate) intr: bool,
@@ -42,6 +43,11 @@ pub struct MountOptions {
     pub(crate) no_open_support: bool,
     pub(crate) no_open_dir_support: bool,
     pub(crate) handle_killpriv: bool,
+    pub(crate) handle_killpriv_v2: bool,
+    pub(crate) direct_io_allow_mmap: bool,
+    pub(crate) disable_auto_inval_data: bool,
+    pub(crate) disable_readdir_plus: bool,
+    pub(crate) posix_acl: Option<bool>,
     pub(crate) write_back: bool,
     pub(crate) force_readdir_plus: bool,
 
@@ -68,6 +74,20 @@ impl MountOptions {
     /// set fuse filesystem name, default is **fuse**.
     pub fn fs_name(&mut self, name: impl Into<String>) -> &mut Self {
         self.fs_name.replace(name.into());
+
+        self
+    }
+
+    /// set fuse filesystem `subtype` (reported as `fuse.<subtype>` in mountinfo on Linux).
+    pub fn subtype(&mut self, subtype: impl Into<String>) -> &mut Self {
+        self.subtype.replace(subtype.into());
+
+        self
+    }
+
+    /// set fuse filesystem `noatime` mount option, default is disable.
+    pub fn noatime(&mut self, noatime: bool) -> &mut Self {
+        self.noatime = noatime;
 
         self
     }
@@ -144,6 +164,53 @@ impl MountOptions {
     /// fs handle killing `suid`/`sgid`/`cap` on `write`/`chown`/`trunc`, default is disable.
     pub fn handle_killpriv(&mut self, handle_killpriv: bool) -> &mut Self {
         self.handle_killpriv = handle_killpriv;
+
+        self
+    }
+
+    /// negotiate `FUSE_HANDLE_KILLPRIV_V2` so the kernel passes `FUSE_WRITE_KILL_SUIDGID` on
+    /// unprivileged writes instead of probing `security.capability`, default is disable.
+    pub fn handle_killpriv_v2(&mut self, handle_killpriv_v2: bool) -> &mut Self {
+        self.handle_killpriv_v2 = handle_killpriv_v2;
+
+        self
+    }
+
+    /// negotiate `FUSE_DIRECT_IO_ALLOW_MMAP` (via `FUSE_INIT_EXT` / `flags2`) to permit `mmap`
+    /// on files opened with `FOPEN_DIRECT_IO`, default is disable.
+    pub fn direct_io_allow_mmap(&mut self, direct_io_allow_mmap: bool) -> &mut Self {
+        self.direct_io_allow_mmap = direct_io_allow_mmap;
+
+        self
+    }
+
+    /// control `FUSE_AUTO_INVAL_DATA` negotiation, default is enable.
+    ///
+    /// Disable this for filesystems that issue explicit cache invalidations and must avoid
+    /// kernel-driven full-file page invalidation on metadata changes.
+    pub fn auto_inval_data(&mut self, auto_inval_data: bool) -> &mut Self {
+        self.disable_auto_inval_data = !auto_inval_data;
+
+        self
+    }
+
+    /// control `FUSE_DO_READDIRPLUS` / `FUSE_READDIRPLUS_AUTO` negotiation, default is enable.
+    ///
+    /// Disable this for filesystems that only implement [`raw::Filesystem::readdir`] and do not
+    /// want the kernel to send `FUSE_READDIRPLUS` requests.
+    pub fn readdir_plus(&mut self, readdir_plus: bool) -> &mut Self {
+        self.disable_readdir_plus = !readdir_plus;
+
+        self
+    }
+
+    /// control `FUSE_POSIX_ACL` negotiation.
+    ///
+    /// When unset, preserves the legacy behavior of enabling `FUSE_POSIX_ACL` whenever
+    /// `default_permissions` is enabled. Explicitly setting `false` keeps `default_permissions`
+    /// without enabling `FUSE_POSIX_ACL` (which implies `FUSE_DONT_MASK` in Linux).
+    pub fn posix_acl(&mut self, posix_acl: bool) -> &mut Self {
+        self.posix_acl = Some(posix_acl);
 
         self
     }
@@ -283,6 +350,10 @@ impl MountOptions {
             ),
         ];
 
+        if let Some(subtype) = &self.subtype {
+            opts.push(format!("subtype={subtype}"));
+        }
+
         if self.allow_root {
             opts.push("allow_root".to_string());
         }
@@ -297,6 +368,10 @@ impl MountOptions {
 
         if self.default_permissions {
             opts.push("default_permissions".to_string());
+        }
+
+        if self.noatime {
+            opts.push("noatime".to_string());
         }
 
         let mut options = OsString::from(opts.join(","));
@@ -389,5 +464,30 @@ impl MountOptions {
             flags.insert(MsFlags::MS_SYNCHRONOUS);
         }
         flags
+    }
+}
+
+#[cfg(all(test, target_os = "linux", feature = "unprivileged"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_with_unprivileged_emits_subtype_noatime_and_permissions() {
+        let mut opts = MountOptions::default();
+        opts.uid(1000)
+            .gid(1000)
+            .fs_name("mountpoint-drive")
+            .subtype("mountpoint-drive")
+            .default_permissions(true)
+            .noatime(true)
+            .allow_other(true);
+
+        let built = opts.build_with_unprivileged();
+        let parts: Vec<&str> = built.to_str().unwrap().split(',').collect();
+        assert!(parts.contains(&"fsname=mountpoint-drive"), "{parts:?}");
+        assert!(parts.contains(&"subtype=mountpoint-drive"), "{parts:?}");
+        assert!(parts.contains(&"default_permissions"), "{parts:?}");
+        assert!(parts.contains(&"noatime"), "{parts:?}");
+        assert!(parts.contains(&"allow_other"), "{parts:?}");
     }
 }

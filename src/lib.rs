@@ -34,7 +34,7 @@ use std::path::Path;
     target_os = "macos"
 ))]
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use errno::Errno;
 pub use helper::{mode_from_kind_and_perm, perm_from_mode_and_kind};
@@ -227,12 +227,29 @@ impl Timestamp {
 
 impl From<SystemTime> for Timestamp {
     fn from(t: SystemTime) -> Self {
-        let d = t
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_else(|_| Duration::from_secs(0));
-        Timestamp {
-            sec: d.as_secs().try_into().unwrap_or(i64::MAX),
-            nsec: d.subsec_nanos(),
+        match t.duration_since(UNIX_EPOCH) {
+            Ok(d) => Timestamp {
+                sec: d.as_secs().try_into().unwrap_or(i64::MAX),
+                nsec: d.subsec_nanos(),
+            },
+            Err(err) => {
+                let d = err.duration();
+                let secs = d.as_secs();
+                let nanos = d.subsec_nanos();
+                if nanos == 0 {
+                    let sec = i64::try_from(secs).map(|s| -s).unwrap_or(i64::MIN);
+                    Timestamp { sec, nsec: 0 }
+                } else {
+                    let sec = secs
+                        .checked_add(1)
+                        .and_then(|s| i64::try_from(s).ok().map(|v| -v))
+                        .unwrap_or(i64::MIN);
+                    Timestamp {
+                        sec,
+                        nsec: 1_000_000_000 - nanos,
+                    }
+                }
+            }
         }
     }
 }
@@ -254,5 +271,33 @@ fn find_macfuse_mount() -> io::Result<PathBuf> {
             ErrorKind::NotFound,
             "macfuse mount binary not found, Please install macfuse first.",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn timestamp_from_system_time_preserves_pre_epoch() {
+        assert_eq!(Timestamp::from(UNIX_EPOCH), Timestamp::new(0, 0));
+        assert_eq!(
+            Timestamp::from(UNIX_EPOCH + Duration::new(42, 123)),
+            Timestamp::new(42, 123)
+        );
+        assert_eq!(
+            Timestamp::from(UNIX_EPOCH - Duration::from_secs(1)),
+            Timestamp::new(-1, 0)
+        );
+        assert_eq!(
+            Timestamp::from(UNIX_EPOCH - Duration::from_nanos(1)),
+            Timestamp::new(-1, 999_999_999)
+        );
+        assert_eq!(
+            Timestamp::from(UNIX_EPOCH - Duration::new(5, 250)),
+            Timestamp::new(-6, 999_999_750)
+        );
     }
 }

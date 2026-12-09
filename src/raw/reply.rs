@@ -347,8 +347,8 @@ impl From<ReplyCreated> for (fuse_entry_out, fuse_open_out) {
             generation: created.generation,
             entry_valid: created.ttl.as_secs(),
             attr_valid: created.ttl.as_secs(),
-            entry_valid_nsec: created.ttl.subsec_micros(),
-            attr_valid_nsec: created.ttl.subsec_micros(),
+            entry_valid_nsec: created.ttl.subsec_nanos(),
+            attr_valid_nsec: created.ttl.subsec_nanos(),
             attr: attr.into(),
         };
 
@@ -463,5 +463,45 @@ impl From<ReplyCopyFileRange> for fuse_write_out {
             size: copied.copied as u32,
             _padding: 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reply_created_preserves_subsecond_nanos() {
+        let created = ReplyCreated {
+            ttl: Duration::new(2, 123_456_789),
+            attr: FileAttr {
+                ino: 7,
+                size: 0,
+                blocks: 0,
+                atime: Timestamp::new(0, 0),
+                mtime: Timestamp::new(0, 0),
+                ctime: Timestamp::new(0, 0),
+                #[cfg(target_os = "macos")]
+                crtime: Timestamp::new(0, 0),
+                kind: FileType::RegularFile,
+                perm: 0o644,
+                nlink: 1,
+                uid: 0,
+                gid: 0,
+                rdev: 0,
+                #[cfg(target_os = "macos")]
+                flags: 0,
+                blksize: 4096,
+            },
+            generation: 1,
+            fh: 3,
+            flags: 0,
+        };
+        let (entry_out, open_out): (fuse_entry_out, fuse_open_out) = created.into();
+        assert_eq!(entry_out.entry_valid, 2);
+        assert_eq!(entry_out.entry_valid_nsec, 123_456_789);
+        assert_eq!(entry_out.attr_valid, 2);
+        assert_eq!(entry_out.attr_valid_nsec, 123_456_789);
+        assert_eq!(open_out.fh, 3);
     }
 }

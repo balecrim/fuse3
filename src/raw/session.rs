@@ -17,7 +17,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::Context;
 use std::task::Poll;
 
@@ -143,6 +143,114 @@ struct MarkOnDrop(Arc<StopSignal>);
 impl Drop for MarkOnDrop {
     fn drop(&mut self) {
         self.0.mark();
+    }
+}
+
+/// Number of pre-reserved write payload buffers kept per `Session`.
+const WRITE_BUFFER_POOL_COUNT: usize = 32;
+
+/// Maximum per-buffer pre-reserved capacity (1 MiB, matching Linux's `FUSE_MAX_MAX_PAGES` on
+/// 4 KiB pages). Untouched anonymous capacity costs zero physical RSS on Linux while avoiding
+/// `mmap()`/`munmap()` calls on writeback payloads that exceed glibc's `M_MMAP_THRESHOLD`.
+const WRITE_BUFFER_PREALLOC_CAP: usize = 1024 * 1024;
+
+/// Payload threshold above which allocating/dropping a fresh `Vec<u8>` risks triggering
+/// `mmap()`/`munmap()` in the system allocator.
+const LARGE_WRITE_MMAP_THRESHOLD: usize = 64 * 1024;
+
+/// Reusable buffer pool for `FUSE_WRITE` payloads.
+///
+/// Linux page-cache writeback submits `FUSE_WRITE` payloads up to `max_pages * PAGE_SIZE`
+/// (typically 256 KiB–1 MiB), which exceeds glibc's default `M_MMAP_THRESHOLD` (128 KiB).
+/// Allocating and dropping a fresh `Vec<u8>` per write forces `mmap()`/`munmap()` on every
+/// write request — causing TLB shootdowns in production and an `mm->mmap_lock` ABBA deadlock
+/// when a thread in the same process calls `munmap()` (`fuse_vma_close` -> `folio_wait_writeback`).
+#[derive(Debug)]
+struct WriteBufferPool {
+    buffers: Mutex<Vec<Vec<u8>>>,
+    available: async_notify::Notify,
+    prealloc_cap: usize,
+}
+
+impl WriteBufferPool {
+    fn new(max_write: usize) -> Arc<Self> {
+        let prealloc_cap = max_write.min(WRITE_BUFFER_PREALLOC_CAP);
+        let mut buffers = Vec::with_capacity(WRITE_BUFFER_POOL_COUNT);
+        if prealloc_cap > 0 {
+            for _ in 0..WRITE_BUFFER_POOL_COUNT {
+                buffers.push(Vec::with_capacity(prealloc_cap));
+            }
+        }
+        Arc::new(Self {
+            buffers: Mutex::new(buffers),
+            available: async_notify::Notify::new(),
+            prealloc_cap,
+        })
+    }
+
+    /// Acquire a pooled buffer containing a copy of `data`, or return `None` when `data`
+    /// exceeds the pre-reserved capacity so the caller can dispatch inline without `mmap()`.
+    async fn acquire(self: &Arc<Self>, data: &[u8]) -> Option<PooledWriteBuffer> {
+        if data.len() > self.prealloc_cap && data.len() >= LARGE_WRITE_MMAP_THRESHOLD {
+            return None;
+        }
+
+        loop {
+            let notified = self.available.notified();
+            {
+                let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pos) = guard.iter().position(|buf| buf.capacity() >= data.len()) {
+                    let mut buf = guard.swap_remove(pos);
+                    buf.clear();
+                    buf.extend_from_slice(data);
+                    return Some(PooledWriteBuffer {
+                        buf,
+                        pool: Arc::clone(self),
+                        keep_in_pool: true,
+                    });
+                }
+                if data.len() < LARGE_WRITE_MMAP_THRESHOLD {
+                    let mut buf = Vec::with_capacity(data.len());
+                    buf.extend_from_slice(data);
+                    return Some(PooledWriteBuffer {
+                        buf,
+                        pool: Arc::clone(self),
+                        keep_in_pool: false,
+                    });
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+struct PooledWriteBuffer {
+    buf: Vec<u8>,
+    pool: Arc<WriteBufferPool>,
+    keep_in_pool: bool,
+}
+
+impl std::ops::Deref for PooledWriteBuffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.buf
+    }
+}
+
+impl Drop for PooledWriteBuffer {
+    fn drop(&mut self) {
+        if !self.keep_in_pool {
+            return;
+        }
+        let mut buf = std::mem::take(&mut self.buf);
+        buf.clear();
+        let mut guard = self.pool.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() < WRITE_BUFFER_POOL_COUNT {
+            guard.push(buf);
+            drop(guard);
+            self.pool.available.notify();
+        }
     }
 }
 
@@ -419,6 +527,7 @@ pub struct Session<FS> {
     fuse_connection: Option<Arc<FuseConnection>>,
     filesystem: Option<Arc<FS>>,
     response_sender: Option<Arc<ResponseSender>>,
+    write_buffers: Option<Arc<WriteBufferPool>>,
     read_stopped: Arc<StopSignal>,
     mount_options: MountOptions,
 }
@@ -452,6 +561,7 @@ impl<FS> Session<FS> {
             fuse_connection: None,
             filesystem: None,
             response_sender: None,
+            write_buffers: None,
             read_stopped: Arc::new(StopSignal::default()),
             mount_options,
         }
@@ -871,6 +981,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         let fs = self.filesystem.take().expect("filesystem not init");
 
         let max_write = self.init_filesystem(&fs, &fuse_connection).await?.get() as usize;
+        self.write_buffers = Some(WriteBufferPool::new(max_write));
         let buffer_size = (max_write + FUSE_WRITE_IN_SIZE).max(FUSE_MIN_READ_BUFFER_SIZE);
 
         let mut header_buffer = vec![0; FUSE_IN_HEADER_SIZE];
@@ -2191,10 +2302,52 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             return;
         }
 
-        let data = data.to_vec();
-
         let resp_sender = self.response_sender().clone();
         let fs = fs.clone();
+
+        let Some(pooled) = self
+            .write_buffers
+            .as_ref()
+            .expect("write_buffers should be initialized")
+            .acquire(data)
+            .await
+        else {
+            // Payload exceeds pre-reserved pooled capacity: run inline borrowing `data` directly
+            // to avoid `mmap()`/`munmap()` allocation inside the FUSE dispatch path.
+            debug!(
+                "write (inline) unique {} inode {} {:?}",
+                request.unique, in_header.nodeid, write_in
+            );
+
+            let reply_write = match fs
+                .write(
+                    request,
+                    in_header.nodeid,
+                    write_in.fh,
+                    write_in.offset,
+                    data,
+                    write_in.write_flags,
+                    write_in.flags,
+                )
+                .await
+            {
+                Err(err) => {
+                    resp_sender.send_err(&request, err).await;
+                    return;
+                }
+
+                Ok(reply_write) => reply_write,
+            };
+
+            let write_out: fuse_write_out = reply_write.into();
+            let out_header = fuse_out_header {
+                len: (FUSE_OUT_HEADER_SIZE + FUSE_WRITE_OUT_SIZE) as u32,
+                error: 0,
+                unique: request.unique,
+            };
+            resp_sender.send2(&out_header, write_out.as_bytes()).await;
+            return;
+        };
 
         spawn(debug_span!("fuse_write"), async move {
             debug!(
@@ -2208,7 +2361,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
                     in_header.nodeid,
                     write_in.fh,
                     write_in.offset,
-                    &data,
+                    &pooled,
                     write_in.write_flags,
                     write_in.flags,
                 )
@@ -4334,5 +4487,42 @@ mod tests {
         });
         rt.block_on(post.wait());
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn write_buffer_pool_reuses_preallocated_buffers_without_realloc() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let pool = WriteBufferPool::new(256 * 1024);
+        let payload = vec![0x5a_u8; 128 * 1024];
+
+        let first = rt.block_on(pool.acquire(&payload)).expect("within cap");
+        assert_eq!(&*first, payload.as_slice());
+        let ptr = first.as_ptr();
+        drop(first);
+
+        // Re-acquiring should reuse an already-reserved buffer without reallocating,
+        // and the pool must remain at its full pre-reserved count after drop.
+        let mut held = Vec::new();
+        let mut saw_same_ptr = false;
+        for _ in 0..WRITE_BUFFER_POOL_COUNT {
+            let buf = rt.block_on(pool.acquire(&payload)).expect("within cap");
+            if buf.as_ptr() == ptr {
+                saw_same_ptr = true;
+            }
+            held.push(buf);
+        }
+        assert!(
+            saw_same_ptr,
+            "dropped write buffer must be returned to pool"
+        );
+        drop(held);
+        assert_eq!(pool.buffers.lock().unwrap().len(), WRITE_BUFFER_POOL_COUNT);
+
+        // Oversized payload (> prealloc_cap) falls back to inline dispatch (None).
+        let oversized = vec![0u8; 256 * 1024 + 1];
+        assert!(rt.block_on(pool.acquire(&oversized)).is_none());
     }
 }

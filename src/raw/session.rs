@@ -16,7 +16,8 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::task::Context;
 use std::task::Poll;
 
@@ -78,7 +79,17 @@ impl MountHandle {
         self.inner
             .take()
             .expect("unmount call twice")
-            .inner_unmount()
+            .inner_unmount(false)
+            .await
+    }
+
+    /// Unmount the filesystem lazily (detaching the mount point even if external file
+    /// descriptors remain open), then wait for [`Filesystem::destroy`] to complete.
+    pub async fn unmount_lazy(mut self) -> IoResult<()> {
+        self.inner
+            .take()
+            .expect("unmount call twice")
+            .inner_unmount(true)
             .await
     }
 }
@@ -92,14 +103,46 @@ impl Drop for MountHandle {
 
             #[cfg(all(not(feature = "tokio-runtime"), feature = "async-io-runtime"))]
             {
-                task::spawn(inner.inner_unmount()).detach();
+                task::spawn(inner.inner_unmount(false)).detach();
             }
 
             #[cfg(all(not(feature = "async-io-runtime"), feature = "tokio-runtime"))]
             {
-                task::spawn(inner.inner_unmount());
+                task::spawn(inner.inner_unmount(false));
             }
         }
+    }
+}
+
+/// One-way latch signaling that the FUSE read loop has stopped and dropped `/dev/fuse`.
+#[derive(Debug, Default)]
+struct StopSignal {
+    stopped: AtomicBool,
+    notify: async_notify::Notify,
+}
+
+impl StopSignal {
+    fn mark(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.notify.notify();
+    }
+
+    async fn wait(&self) {
+        while !self.stopped.load(Ordering::Acquire) {
+            let notified = self.notify.notified();
+            if self.stopped.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+struct MarkOnDrop(Arc<StopSignal>);
+
+impl Drop for MarkOnDrop {
+    fn drop(&mut self) {
+        self.0.mark();
     }
 }
 
@@ -108,8 +151,8 @@ impl Drop for MountHandle {
 pub(crate) struct ResponseSender {
     /// notify session when send failed, session will stop and unmount when receive this notify
     send_failed: Arc<async_notify::Notify>,
-    /// connection to write response
-    connection: Arc<FuseConnection>,
+    /// weak connection reference so retained notifiers or late replies never keep `/dev/fuse` open
+    connection: Weak<FuseConnection>,
 }
 
 impl ResponseSender {
@@ -134,18 +177,37 @@ impl ResponseSender {
         .await;
     }
 
-    /// Send a response or notification from borrowed buffers in a single write.
+    /// Send a response from borrowed buffers in a single write.
     pub(crate) async fn send(&self, bufs: &[IoSlice<'_>]) {
-        if let Err(err) = self.connection.write_vectored(bufs).await {
+        let Some(connection) = self.connection.upgrade() else {
+            debug!("fuse connection already closed, ignoring late reply");
+            return;
+        };
+
+        if let Err(err) = connection.write_vectored(bufs).await {
             if err.kind() == ErrorKind::NotFound {
                 warn!(
                     "may reply interrupted fuse request, ignore this error {}",
                     err
                 );
+            } else if err.raw_os_error() == Some(libc::ENODEV) {
+                debug!("fuse device disconnected while sending reply: {}", err);
             } else {
                 error!("reply fuse failed {}", err);
                 self.send_failed.notify();
             }
+        }
+    }
+
+    /// Send an out-of-band kernel notification without tearing down the session on error.
+    pub(crate) async fn send_notify(&self, bufs: &[IoSlice<'_>]) {
+        let Some(connection) = self.connection.upgrade() else {
+            debug!("fuse connection already closed, dropping kernel notification");
+            return;
+        };
+
+        if let Err(err) = connection.write_vectored(bufs).await {
+            debug!("notify fuse kernel failed: {}", err);
         }
     }
 
@@ -166,6 +228,7 @@ struct MountHandleInner {
     task: JoinHandle<IoResult<()>>,
     mount_path: PathBuf,
     destroy_notify: Arc<async_notify::Notify>,
+    read_stopped: Arc<StopSignal>,
     #[cfg(any(
         all(target_os = "linux", feature = "unprivileged"),
         target_os = "macos"
@@ -173,96 +236,160 @@ struct MountHandleInner {
     unprivileged: bool,
 }
 
-impl MountHandleInner {
-    async fn inner_unmount(self) -> IoResult<()> {
-        self.destroy_notify.notify();
+async fn unmount_mount_path(
+    mount_path: PathBuf,
+    #[cfg(any(
+        all(target_os = "linux", feature = "unprivileged"),
+        target_os = "macos"
+    ))]
+    unprivileged: bool,
+    lazy: bool,
+) -> IoResult<()> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = lazy;
 
-        #[cfg(all(not(feature = "tokio-runtime"), feature = "async-io-runtime"))]
+    #[cfg(all(not(feature = "tokio-runtime"), feature = "async-io-runtime"))]
+    {
+        #[cfg(target_os = "freebsd")]
         {
-            // wait destroy done
-            self.task.await?;
-
-            // TODO: freebsd mount is unprivileged, then unmount is unprivileged too?
-            #[cfg(target_os = "freebsd")]
-            {
-                task::spawn_blocking(move || {
-                    mount::unmount(&self.mount_path, MntFlags::MNT_SYNCHRONOUS)
-                })
+            task::spawn_blocking(move || mount::unmount(&mount_path, MntFlags::MNT_SYNCHRONOUS))
                 .await?;
-            }
-
-            #[cfg(target_os = "macos")]
-            {
-                task::spawn_blocking(move || {
-                    mount::unmount(&self.mount_path, MntFlags::MNT_SYNCHRONOUS)
-                })
-                .await?;
-            }
-
-            #[cfg(target_os = "linux")]
-            {
-                #[cfg(all(target_os = "linux", feature = "unprivileged"))]
-                if self.unprivileged {
-                    let binary_path = find_fusermount3()?;
-                    let mut child = Command::new(binary_path)
-                        .args([OsStr::new("-u"), self.mount_path.as_os_str()])
-                        .spawn()?;
-                    if !child.status().await?.success() {
-                        return Err(IoError::other("call fusermount3 -u to unmount failed"));
-                    }
-
-                    return Ok(());
-                }
-
-                task::spawn_blocking(move || mount::umount(&self.mount_path)).await?;
-            }
         }
 
-        #[cfg(all(not(feature = "async-io-runtime"), feature = "tokio-runtime"))]
+        #[cfg(target_os = "macos")]
         {
-            // wait destroy done
-            self.task.await.unwrap()?;
+            let _ = unprivileged;
+            task::spawn_blocking(move || mount::unmount(&mount_path, MntFlags::MNT_SYNCHRONOUS))
+                .await?;
+        }
 
-            // TODO: freebsd mount is unprivileged, then unmount is unprivileged too?
-            #[cfg(target_os = "freebsd")]
-            {
-                task::spawn_blocking(move || {
-                    mount::unmount(&self.mount_path, MntFlags::MNT_SYNCHRONOUS)
-                })
-                .await
-                .unwrap()?;
-            }
-            #[cfg(target_os = "macos")]
-            {
-                task::spawn_blocking(move || {
-                    mount::unmount(&self.mount_path, MntFlags::MNT_SYNCHRONOUS)
-                })
-                .await
-                .unwrap()?;
-            }
-
-            #[cfg(target_os = "linux")]
-            {
-                #[cfg(all(target_os = "linux", feature = "unprivileged"))]
-                if self.unprivileged {
-                    let binary_path = find_fusermount3()?;
-                    let mut child = Command::new(binary_path)
-                        .args([OsStr::new("-u"), self.mount_path.as_os_str()])
-                        .spawn()?;
-                    if !child.wait().await?.success() {
-                        return Err(IoError::other("call fusermount3 -u to unmount failed"));
-                    }
-
-                    return Ok(());
+        #[cfg(target_os = "linux")]
+        {
+            #[cfg(all(target_os = "linux", feature = "unprivileged"))]
+            if unprivileged {
+                let binary_path = find_fusermount3()?;
+                let mut cmd = Command::new(binary_path);
+                if lazy {
+                    cmd.args([
+                        OsStr::new("-u"),
+                        OsStr::new("-q"),
+                        OsStr::new("-z"),
+                        OsStr::new("--"),
+                        mount_path.as_os_str(),
+                    ]);
+                } else {
+                    cmd.args([OsStr::new("-u"), mount_path.as_os_str()]);
+                }
+                let mut child = cmd.spawn()?;
+                if !child.status().await?.success() {
+                    return Err(IoError::other("call fusermount3 -u to unmount failed"));
                 }
 
-                task::spawn_blocking(move || mount::umount(&self.mount_path))
+                return Ok(());
+            }
+
+            if lazy {
+                task::spawn_blocking(move || {
+                    mount::umount2(&mount_path, mount::MntFlags::MNT_DETACH)
+                })
+                .await?;
+            } else {
+                task::spawn_blocking(move || mount::umount(&mount_path)).await?;
+            }
+        }
+    }
+
+    #[cfg(all(not(feature = "async-io-runtime"), feature = "tokio-runtime"))]
+    {
+        #[cfg(target_os = "freebsd")]
+        {
+            task::spawn_blocking(move || mount::unmount(&mount_path, MntFlags::MNT_SYNCHRONOUS))
+                .await
+                .unwrap()?;
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let _ = unprivileged;
+            task::spawn_blocking(move || mount::unmount(&mount_path, MntFlags::MNT_SYNCHRONOUS))
+                .await
+                .unwrap()?;
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            #[cfg(all(target_os = "linux", feature = "unprivileged"))]
+            if unprivileged {
+                let binary_path = find_fusermount3()?;
+                let mut cmd = Command::new(binary_path);
+                if lazy {
+                    cmd.args([
+                        OsStr::new("-u"),
+                        OsStr::new("-q"),
+                        OsStr::new("-z"),
+                        OsStr::new("--"),
+                        mount_path.as_os_str(),
+                    ]);
+                } else {
+                    cmd.args([OsStr::new("-u"), mount_path.as_os_str()]);
+                }
+                let mut child = cmd.spawn()?;
+                if !child.wait().await?.success() {
+                    return Err(IoError::other("call fusermount3 -u to unmount failed"));
+                }
+
+                return Ok(());
+            }
+
+            if lazy {
+                task::spawn_blocking(move || {
+                    mount::umount2(&mount_path, mount::MntFlags::MNT_DETACH)
+                })
+                .await
+                .unwrap()?;
+            } else {
+                task::spawn_blocking(move || mount::umount(&mount_path))
                     .await
                     .unwrap()?;
             }
         }
+    }
 
-        Ok(())
+    Ok(())
+}
+
+impl MountHandleInner {
+    async fn inner_unmount(self, lazy: bool) -> IoResult<()> {
+        // Stop admitting new requests and close `/dev/fuse` before detaching the mount point
+        // so unmount cannot hang waiting on a paused `destroy()` handler.
+        self.destroy_notify.notify();
+        self.read_stopped.wait().await;
+
+        let unmount_result = unmount_mount_path(
+            self.mount_path,
+            #[cfg(any(
+                all(target_os = "linux", feature = "unprivileged"),
+                target_os = "macos"
+            ))]
+            self.unprivileged,
+            lazy,
+        )
+        .await;
+
+        // Always wait for the session task (including `Filesystem::destroy`) even if unmounting
+        // reported an error (e.g. already unmounted externally).
+        #[cfg(all(not(feature = "tokio-runtime"), feature = "async-io-runtime"))]
+        let task_result = self.task.await;
+
+        #[cfg(all(not(feature = "async-io-runtime"), feature = "tokio-runtime"))]
+        let task_result = match self.task.await {
+            Ok(res) => res,
+            Err(err) if err.is_cancelled() => Err(IoError::new(ErrorKind::Interrupted, err)),
+            Err(err) => std::panic::resume_unwind(err.into_panic()),
+        };
+
+        unmount_result?;
+        task_result
     }
 }
 
@@ -276,12 +403,13 @@ impl Future for MountHandle {
 
     #[cfg(feature = "tokio-runtime")]
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // The unwrap is necessary in order to provide the same API for both runtimes, and actually
-        // unwrap should not panic, when MountHandle is canceled by unmount method, user has no
-        // chance to poll again
         Pin::new(&mut self.inner.as_mut().expect("inner should be Some()").task)
             .poll(cx)
-            .map(Result::unwrap)
+            .map(|res| match res {
+                Ok(inner) => inner,
+                Err(err) if err.is_cancelled() => Err(IoError::new(ErrorKind::Interrupted, err)),
+                Err(err) => std::panic::resume_unwind(err.into_panic()),
+            })
     }
 }
 
@@ -291,6 +419,7 @@ pub struct Session<FS> {
     fuse_connection: Option<Arc<FuseConnection>>,
     filesystem: Option<Arc<FS>>,
     response_sender: Option<Arc<ResponseSender>>,
+    read_stopped: Arc<StopSignal>,
     mount_options: MountOptions,
 }
 
@@ -323,6 +452,7 @@ impl<FS> Session<FS> {
             fuse_connection: None,
             filesystem: None,
             response_sender: None,
+            read_stopped: Arc::new(StopSignal::default()),
             mount_options,
         }
     }
@@ -397,11 +527,14 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         debug!("mount {:?} success", mount_path);
 
+        let read_stopped = self.read_stopped.clone();
+
         Ok(MountHandle {
             inner: Some(MountHandleInner {
                 task: task::spawn(self.inner_mount()),
                 mount_path: mount_path.to_path_buf(),
                 destroy_notify: notify,
+                read_stopped,
                 unprivileged: true,
             }),
         })
@@ -432,11 +565,14 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         debug!("mount {:?} success", mount_path);
 
+        let read_stopped = self.read_stopped.clone();
+
         Ok(MountHandle {
             inner: Some(MountHandleInner {
                 task: task::spawn(self.inner_mount()),
                 mount_path: mount_path.to_path_buf(),
                 destroy_notify: notify,
+                read_stopped,
                 unprivileged: true,
             }),
         })
@@ -487,11 +623,14 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         debug!("mount {:?} success", mount_path);
 
+        let read_stopped = self.read_stopped.clone();
+
         Ok(MountHandle {
             inner: Some(MountHandleInner {
                 task: task::spawn(self.inner_mount()),
                 mount_path: mount_path.to_path_buf(),
                 destroy_notify: notify,
+                read_stopped,
                 #[cfg(all(target_os = "linux", feature = "unprivileged"))]
                 unprivileged: false,
             }),
@@ -530,11 +669,14 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
         debug!("mount {:?} success", mount_path);
 
+        let read_stopped = self.read_stopped.clone();
+
         Ok(MountHandle {
             inner: Some(MountHandleInner {
                 task: task::spawn(self.inner_mount()),
                 mount_path: mount_path.to_path_buf(),
                 destroy_notify: notify,
+                read_stopped,
             }),
         })
     }
@@ -552,7 +694,8 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
     }
 
     async fn inner_mount(mut self) -> IoResult<()> {
-        let fuse_write_connection = self.fuse_connection.as_ref().unwrap().clone();
+        let _stop_guard = MarkOnDrop(self.read_stopped.clone());
+        let fuse_write_connection = Arc::downgrade(self.fuse_connection.as_ref().unwrap());
 
         let send_failed = Arc::new(async_notify::Notify::new());
         self.response_sender.replace(Arc::new(ResponseSender {
@@ -739,6 +882,8 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
                 .await
             {
                 ReadResult::Destroy => {
+                    drop(fuse_connection);
+                    self.read_stopped.mark();
                     fs.destroy(Request {
                         unique: 0,
                         uid: 0,
@@ -798,6 +943,8 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
                 fuse_opcode::FUSE_DESTROY => {
                     debug!("receive fuse destroy");
 
+                    drop(fuse_connection);
+                    self.read_stopped.mark();
                     fs.destroy(request).await;
 
                     debug!("fuse destroyed");
@@ -4166,5 +4313,26 @@ mod tests {
             negotiate_init_flags(kernel_flags & !FUSE_INIT_EXT, kernel_flags2, &opts);
         assert_eq!(flags_no_ext & FUSE_INIT_EXT, 0);
         assert_eq!(flags2_no_ext, 0);
+    }
+
+    #[test]
+    fn stop_signal_resolves_for_mark_before_and_after_wait() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let pre = Arc::new(StopSignal::default());
+        pre.mark();
+        rt.block_on(pre.wait());
+        rt.block_on(pre.wait());
+
+        let post = Arc::new(StopSignal::default());
+        let trigger = post.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let _guard = MarkOnDrop(trigger);
+        });
+        rt.block_on(post.wait());
+        handle.join().unwrap();
     }
 }
